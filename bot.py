@@ -3723,6 +3723,12 @@ async def on_ready() -> None:
         autopost_loop.start()
     if not autoclean_loop.is_running():
         autoclean_loop.start()
+    if os.getenv("PK_DASHBOARD_ENABLED") == "1":
+        try:
+            from pk_dashboard_sync import start_dashboard_publisher
+            start_dashboard_publisher(DB_PATH)
+        except Exception as exc:
+            print("PK dashboard hook failed:", type(exc).__name__, flush=True)
 
 
 @bot.event

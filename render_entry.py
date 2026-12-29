@@ -1,0 +1,77 @@
+"""Free, isolated staging host. The live bot database and production guild are never accessed.
+No real Discord sends enabled in this deployment. A separate explicitly allowed
+sandbox send adapter is required after authorization and actual guild checks.
+"""
+from __future__ import annotations
+import os,base64,hashlib,sqlite3,re,tempfile
+from pathlib import Path
+from fastapi import FastAPI,HTTPException
+from fastapi.responses import HTMLResponse,JSONResponse
+from app import create_app
+from access import Denied
+from discord_oauth import DiscordProvider
+from sessions import SessionStore
+from guild_config import ConfigStore
+from play_drafts import DraftStore,SPORT_ICON
+from corrections import Rules,setup_demo_schema
+from platform_catalog import LOOKUP
+
+def fallback():
+    app=FastAPI(docs_url=None,redoc_url=None,openapi_url=None)
+    @app.get("/health")
+    async def health():return {"ok":True,"mode":"sandbox","discord_configured":False,"publishing_enabled":False}
+    @app.get("/",response_class=HTMLResponse)
+    async def index():
+        return """<!doctype html><html lang="en"><meta name="viewport" content="width=device-width,initial-scale=1"><title>BetTracker OAuth Test</title><body style="font-family:system-ui;background:#101622;color:#f4f6ff;max-width:760px;margin:4rem auto;padding:24px"><h1>BetTracker OAuth Test</h1><p>Isolated test service is online. Discord authorization has not been configured yet.</p><p>No production records, no live Discord publishing. The private PropKitchen results dashboard is unchanged.</p></body></html>"""
+    @app.get("/auth/start")
+    async def not_ready():raise HTTPException(503,"Discord staging credentials are not configured")
+    return app
+
+def calc(risk,odds,result):
+    if result in {"push","void"}:return 0.0
+    if result=="loss":return -risk
+    if str(odds).endswith("x"):return risk*(float(odds[:-1])-1)
+    n=int(odds);return risk*(n/100 if n>0 else 100/abs(n))
+def canonical_odds(s):
+    s=s.strip().lower()
+    if re.fullmatch(r"[+-]\d{3,5}",s) and abs(int(s))>=100:return s
+    if re.fullmatch(r"\d+(?:\.\d{1,3})?x",s) and float(s[:-1])>1:return s
+    return ""
+def canonical_platform(s):return LOOKUP.get(s.strip().casefold(),("",""))
+def canonical_sport(s):return s.strip().upper() if s.strip().upper() in SPORT_ICON else None
+
+class ScopedDiscordProvider(DiscordProvider):
+    def __init__(self,*args,allowed_guilds,**kwargs):
+        super().__init__(*args,**kwargs);self.allowed=frozenset(allowed_guilds)
+    def check(self,guild):
+        if str(guild) not in self.allowed:raise Denied("Server is outside isolated pilot")
+    async def user(self,token):
+        u=await super().user(token)
+        if not await self.guilds(token):raise Denied("Account is not a member of an allowed test server")
+        return u
+    async def guilds(self,token):return [g for g in await super().guilds(token) if str(g["id"]) in self.allowed]
+    async def context(self,token,guild_id,user_id):self.check(guild_id);return await super().context(token,guild_id,user_id)
+    async def bot_context(self,ctx):self.check(ctx.guild_id);return await super().bot_context(ctx)
+    async def install_url(self,token,guild_id):self.check(guild_id);return await super().install_url(token,guild_id)
+    async def member(self,guild_id,user_id):self.check(guild_id);return await super().member(guild_id,user_id)
+    async def search_members(self,guild_id,query):self.check(guild_id);return await super().search_members(guild_id,query)
+
+def build():
+    required=["DISCORD_CLIENT_ID","DISCORD_CLIENT_SECRET","DISCORD_TEST_BOT_TOKEN","DISCORD_TEST_GUILDS","PILOT_SESSION_SECRET","RENDER_EXTERNAL_URL"]
+    if any(not os.getenv(k) for k in required):return fallback()
+    allowed=[x.strip() for x in os.environ["DISCORD_TEST_GUILDS"].split(",") if x.strip()]
+    if not allowed or any(not re.fullmatch(r"\d{15,20}",x) for x in allowed) or len(allowed)>3:return fallback()
+    origin=os.environ["RENDER_EXTERNAL_URL"].rstrip("/")
+    if not origin.startswith("https://"):return fallback()
+    key=base64.urlsafe_b64encode(hashlib.sha256(os.environ["PILOT_SESSION_SECRET"].encode()).digest())
+    root=Path(tempfile.mkdtemp(prefix="bettracker-sandbox-"));ledger=root/"sandbox.db"
+    with sqlite3.connect(ledger) as con:
+        con.execute("""CREATE TABLE bets(message_id INTEGER UNIQUE,guild_id INTEGER,channel_id INTEGER,capper_user_id INTEGER,result TEXT,risk_units REAL,net_units REAL,odds_text TEXT,bet_date TEXT,sport TEXT,market TEXT,player TEXT,line TEXT,platform TEXT,platform_type TEXT,sportsbook TEXT,wager_category TEXT,grade_reaction TEXT,grader_user_id INTEGER,admin_override INTEGER,graded_utc TEXT,odds_format TEXT,multiplier REAL,content TEXT,capper TEXT)""")
+        con.execute("""CREATE TABLE correction_audit(message_id,table_name,field_name,old_value,new_value,changed_by_user_id,changed_utc,note)""")
+        setup_demo_schema(con)
+    provider=ScopedDiscordProvider(os.environ["DISCORD_CLIENT_ID"],os.environ["DISCORD_CLIENT_SECRET"],origin+"/auth/callback",os.environ["DISCORD_TEST_BOT_TOKEN"],allowed_guilds=allowed)
+    app=create_app(provider=provider,sessions=SessionStore(root/"sessions.db",key),policies={},ledger_path=ledger,rules=Rules(calc,canonical_odds,canonical_platform,canonical_sport),origin=origin,config_store=ConfigStore(root/"config.db"),draft_store=DraftStore(root/"drafts.db"),corrections_enabled=False)
+    @app.get("/health")
+    async def health():return JSONResponse({"ok":True,"mode":"sandbox","discord_configured":True,"publishing_enabled":False})
+    return app
+app=build()

@@ -1,8 +1,8 @@
 (function(global){
 "use strict";
 const catalog=[
- ["Sportsbooks",["FanDuel Sportsbook","Fanatics Sportsbook","DraftKings Sportsbook","Caesars Sportsbook","theScore Bet","Hard Rock Bet","BetMGM","bet365","BetRivers","Bally Bet"]],
- ["DFS pick'em",["PrizePicks","Underdog Picks","Sleeper Player Picks","Betr Picks","Chalkboard Social Sports Picks","Dabble (US)","DraftKings Pick6","Boom Sports (Boom Fantasy)","ParlayPlay","Splash Sports QuickPicks","SmackTok"]],
+ ["Sportsbooks",["FanDuel Sportsbook","Fanatics Sportsbook","DraftKings Sportsbook","Caesars Sportsbook","theScore Bet","Hard Rock Bet","BetMGM","bet365","BetRivers","Bally Bet","ESPN BET (historical)"]],
+ ["DFS pick'em",["PrizePicks","Underdog Picks","Sleeper Player Picks","Betr Picks","Chalkboard Social Sports Picks","Dabble (US)","DraftKings Pick6","Boom Sports (Boom Fantasy)","ParlayPlay","Splash Sports QuickPicks","SmackTok","Hotstreak (historical)"]],
  ["Prediction markets",["Novig","ProphetX","Kalshi","Polymarket (US)","OG","FanDuel Predicts","DraftKings Predictions","Underdog Prediction Parlays"]],
  ["Social / sweeps",["Fliff","Onyx Odds","Thrillzz","Rebet","Courtside","Betr Social"]],
  ["Offshore books",["BetOnline","Bovada","MyBookie","BetWhale","Bookmaker.eu"]]

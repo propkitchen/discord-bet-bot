@@ -4,6 +4,7 @@ A future trusted worker must supply the actual bot sender and a registrar using 
 authoritative BetTracker insert_pending path. Never retry an ambiguous send.
 """
 import contextlib
+import hashlib
 from datetime import date
 import json
 import math
@@ -128,6 +129,13 @@ def normalize(data,rules):
     if len(content)>1900:raise ValueError("Preview too long")
     return result,content
 
+def wager_fingerprint(payload):
+    # Price, stake, date, product and selection identity define the wager;
+    # notification roles, writeup, post number and target channel do not.
+    value={k:payload.get(k) for k in ("sport","date","platform","wager_category","odds","units")}
+    value["legs"]=sorted(l["text"].casefold().strip() for l in payload.get("legs",[]))
+    return hashlib.sha256(json.dumps(value,sort_keys=True,separators=(",",":"),ensure_ascii=False).encode()).hexdigest()
+
 class DraftStore:
     def __init__(self,path):
         self.path=path
@@ -136,7 +144,11 @@ class DraftStore:
                 id TEXT PRIMARY KEY,nonce TEXT UNIQUE NOT NULL,guild TEXT NOT NULL,
                 channel TEXT NOT NULL,actor TEXT NOT NULL,capper TEXT NOT NULL,
                 payload TEXT NOT NULL,content TEXT NOT NULL,state TEXT NOT NULL,
-                expires REAL NOT NULL,message_id TEXT UNIQUE,updated REAL NOT NULL)""")
+                expires REAL NOT NULL,message_id TEXT UNIQUE,updated REAL NOT NULL,wager_key TEXT)""")
+            if "wager_key" not in {r[1] for r in c.execute("PRAGMA table_info(draft_outbox)").fetchall()}:c.execute("ALTER TABLE draft_outbox ADD COLUMN wager_key TEXT")
+            for row in c.execute("SELECT id,payload FROM draft_outbox WHERE wager_key IS NULL").fetchall():
+                try:c.execute("UPDATE draft_outbox SET wager_key=? WHERE id=?",(wager_fingerprint(json.loads(row["payload"])),row["id"]))
+                except (TypeError,ValueError,KeyError):pass
     @contextlib.contextmanager
     def connect(self):
         c=sqlite3.connect(self.path,timeout=5)
@@ -151,7 +163,7 @@ class DraftStore:
         authorize_roles(ctx,botctx,policy,mapping,payload["notify_role_ids"])
         pid=secrets.token_urlsafe(24);nonce=secrets.token_hex(12);now=time.time()
         with self.connect() as c:
-            c.execute("INSERT INTO draft_outbox VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",(pid,nonce,mapping.guild_id,mapping.channel_id,actor,mapping.capper_name,json.dumps(payload),content,"draft",now+900,None,now))
+            c.execute("INSERT INTO draft_outbox VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",(pid,nonce,mapping.guild_id,mapping.channel_id,actor,mapping.capper_name,json.dumps(payload),content,"draft",now+900,None,now,wager_fingerprint(payload)))
         return {"preview_id":pid,"channel":name,"capper":mapping.capper_name,"content":content,"status":"draft","warnings":["No Discord message or ledger entry has been created.","Notification roles selected explicitly." if payload["notify_role_ids"] else "Role pings are off."]}
     def publish(self,ctx,botctx,policy,actor,mapping,pid,sender,registrar):
         # Sender and registrar are server-side injected adapters, never client-provided.
@@ -165,7 +177,7 @@ class DraftStore:
             if r["state"] in ("sending","registering","needs_review"):raise PublishConflict("Previous send outcome needs review; do not resend")
             if r["state"]=="draft":
                 if r["expires"]<time.time():raise PublishConflict("Preview expired")
-                other=c.execute("SELECT id FROM draft_outbox WHERE id!=? AND guild=? AND channel=? AND actor=? AND payload=? AND state IN ('sending','registering','sent','registered','needs_review') LIMIT 1",(pid,r["guild"],r["channel"],r["actor"],r["payload"])).fetchone()
+                other=c.execute("SELECT id FROM draft_outbox WHERE id!=? AND guild=? AND actor=? AND wager_key=? AND state IN ('sending','registering','sent','registered','needs_review') LIMIT 1",(pid,r["guild"],r["actor"],r["wager_key"])).fetchone()
                 if other:raise PublishConflict("An identical play has already been posted or is awaiting review")
                 c.execute("UPDATE draft_outbox SET state='sending',updated=? WHERE id=?",(time.time(),pid))
                 send=True

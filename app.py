@@ -113,6 +113,19 @@ def create_app(*,provider,sessions,policies,ledger_path,rules,origin,corrections
     async def records(guild:str,request:Request):
         s=session(request);ctx=await context(s,guild);return {"guild":ctx.name,"records":rows_for(ctx,policy(guild),s,guild),"can_manage":can_manage(ctx,s["user_id"],guild)}
 
+    @app.get("/api/servers/{guild}/pending")
+    async def pending(guild:str,request:Request):
+        s=session(request);ctx=await context(s,guild);p=policy(guild)
+        try:channels=permitted_channels(ctx,p,s["user_id"],guild)
+        except Denied:raise HTTPException(403,"Server records not permitted")
+        if not channels:return {"records":[]}
+        with contextlib.closing(sqlite3.connect(ledger_path)) as c:
+            c.row_factory=sqlite3.Row
+            if not c.execute("SELECT 1 FROM sqlite_master WHERE name='pending' AND type='table'").fetchone():return {"records":[]}
+            marks=",".join("?" for _ in channels)
+            rows=c.execute(f"""SELECT CAST(message_id AS TEXT) AS pick_id,capper,market,player,sport,wager_category,platform,risk_units,bet_date,odds_text FROM pending WHERE guild_id=? AND channel_id IN ({marks})""",(int(guild),*map(int,channels))).fetchall()
+            return {"records":[dict(r) for r in rows]}
+
     @app.get("/api/servers/{guild}/export")
     async def export(guild:str,request:Request):
         s=session(request);ctx=await manager(s,guild);rows=rows_for(ctx,policy(guild),s,guild)

@@ -1,6 +1,5 @@
 """Free, isolated staging host. The live bot database and production guild are never accessed.
-No real Discord sends enabled in this deployment. A separate explicitly allowed
-sandbox send adapter is required after authorization and actual guild checks.
+Real sandbox sending remains disabled by default; explicit sandbox config required.
 """
 from __future__ import annotations
 import os,base64,hashlib,sqlite3,re,tempfile
@@ -15,6 +14,7 @@ from guild_config import ConfigStore
 from play_drafts import DraftStore,SPORT_ICON
 from corrections import Rules,setup_demo_schema
 from platform_catalog import LOOKUP
+from sandbox_sender import SandboxSender
 
 def fallback():
     app=FastAPI(docs_url=None,redoc_url=None,openapi_url=None)
@@ -67,11 +67,17 @@ def build():
     root=Path(tempfile.mkdtemp(prefix="bettracker-sandbox-"));ledger=root/"sandbox.db"
     with sqlite3.connect(ledger) as con:
         con.execute("""CREATE TABLE bets(message_id INTEGER UNIQUE,guild_id INTEGER,channel_id INTEGER,capper_user_id INTEGER,result TEXT,risk_units REAL,net_units REAL,odds_text TEXT,bet_date TEXT,sport TEXT,market TEXT,player TEXT,line TEXT,platform TEXT,platform_type TEXT,sportsbook TEXT,wager_category TEXT,grade_reaction TEXT,grader_user_id INTEGER,admin_override INTEGER,graded_utc TEXT,odds_format TEXT,multiplier REAL,content TEXT,capper TEXT)""")
+        con.execute("""CREATE TABLE pending(message_id INTEGER PRIMARY KEY,guild_id INTEGER,channel_id INTEGER,capper TEXT,capper_user_id INTEGER,author_user_id INTEGER,content TEXT,created_utc TEXT,bet_date TEXT,sport TEXT,risk_units REAL,odds_text TEXT,jump_url TEXT,league TEXT,event TEXT,player TEXT,team TEXT,opponent TEXT,bet_type TEXT,market TEXT,line TEXT,sportsbook TEXT,odds_format TEXT,multiplier REAL,wager_category TEXT,platform TEXT,platform_type TEXT,duplicate_key TEXT)""")
         con.execute("""CREATE TABLE correction_audit(message_id,table_name,field_name,old_value,new_value,changed_by_user_id,changed_utc,note)""")
         setup_demo_schema(con)
     provider=ScopedDiscordProvider(os.environ["DISCORD_CLIENT_ID"],os.environ["DISCORD_CLIENT_SECRET"],origin+"/auth/callback",os.environ["DISCORD_TEST_BOT_TOKEN"],allowed_guilds=allowed)
-    app=create_app(provider=provider,sessions=SessionStore(root/"sessions.db",key),policies={},ledger_path=ledger,rules=Rules(calc,canonical_odds,canonical_platform,canonical_sport),origin=origin,config_store=ConfigStore(root/"config.db"),draft_store=DraftStore(root/"drafts.db"),corrections_enabled=False)
+    sender=None;registrar=None
+    if os.getenv("PILOT_ENABLE_SANDBOX_PUBLISH")=="1":
+        channels=[c.strip() for c in os.environ.get("DISCORD_TEST_CHANNELS","").split(",") if c.strip()]
+        if channels and all(re.fullmatch(r"\d{15,20}",c) for c in channels) and len(channels)<=3:
+            transport=SandboxSender(os.environ["DISCORD_TEST_BOT_TOKEN"],allowed,channels);sender=transport.send;registrar=lambda **kw:transport.register(ledger,**kw)
+    app=create_app(provider=provider,sessions=SessionStore(root/"sessions.db",key),policies={},ledger_path=ledger,rules=Rules(calc,canonical_odds,canonical_platform,canonical_sport),origin=origin,config_store=ConfigStore(root/"config.db"),draft_store=DraftStore(root/"drafts.db"),draft_sender=sender,draft_registrar=registrar,corrections_enabled=False)
     @app.get("/health")
-    async def health():return JSONResponse({"ok":True,"mode":"sandbox","discord_configured":True,"publishing_enabled":False})
+    async def health():return JSONResponse({"ok":True,"mode":"sandbox","discord_configured":True,"publishing_enabled":bool(sender)})
     return app
 app=build()

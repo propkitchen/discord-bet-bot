@@ -1,6 +1,7 @@
 """Opt-in, read-only dashboard publisher. Never modifies BetTracker grading data."""
 from __future__ import annotations
 import contextlib
+from functools import lru_cache
 import hashlib
 import json
 import math
@@ -34,13 +35,13 @@ def valid_date(row):
 def label(value, limit=300):
     return str(value or '')[:limit]
 
-def export_snapshot(db, guild_id):
+def export_snapshot(db, guild_id, describe=None, category_sql="wager_category"):
     uri=Path(db).resolve().as_uri()+'?mode=ro'
     with contextlib.closing(sqlite3.connect(uri,uri=True,timeout=3)) as con:
         con.row_factory=sqlite3.Row
         # The production database may hold other guilds. Never export them or legacy unscoped rows.
-        rows=con.execute("""SELECT CAST(message_id AS TEXT) AS pick_id,capper,sport,bet_date,graded_utc,
-            result,risk_units,net_units,player,bet_type,market,line,platform,sportsbook,event
+        rows=con.execute(f"""SELECT CAST(message_id AS TEXT) AS pick_id,capper,sport,bet_date,graded_utc,
+            result,risk_units,net_units,player,bet_type,market,line,platform,sportsbook,event,content,({category_sql}) AS normalized_category,odds_text
             FROM bets WHERE guild_id=? ORDER BY bet_date,message_id""",(guild_id,)).fetchall()
         unknown=con.execute("SELECT count(*) FROM bets WHERE guild_id=0").fetchone()[0]
     if len(rows)>50000: raise ValueError('Ledger exceeds safe snapshot limit')
@@ -50,12 +51,17 @@ def export_snapshot(db, guild_id):
         if result not in {'win','loss','push','void'} or not math.isfinite(p['risk_units']) or not math.isfinite(p['net_units']) or p['risk_units']<0:
             raise ValueError('Invalid graded record')
         pick=' '.join(str(p.get(k) or '').strip() for k in ('player','bet_type','line','market')).strip()
+        recap_label=""
+        if describe:
+            try: recap_label=describe(p.get('content') or '',p.get('market') or '',max_len=180)
+            except Exception: pass
+        category=p.get('normalized_category') if p.get('normalized_category') in {'STRAIGHT','DFS','SPORTSBOOK_PARLAY'} else 'UNSPECIFIED'
         picks.append({'pick_id':p['pick_id'],'capper':label(p['capper'],80),
             'sport':label(p['sport'],80) or 'Unknown','bet_date':valid_date(p),'graded_utc':label(p['graded_utc'],80),
             'result':result,'risk_units':p['risk_units'],'net_units':p['net_units'],
             'pick':label(pick or p.get('event') or ('Pick '+p['pick_id']),500),
             'platform':label(p.get('platform') or p.get('sportsbook') or 'Unknown'),
-            'market':label(p.get('market') or 'Unspecified')})
+            'market':label(p.get('market') or 'Unspecified'), 'recap_label':label(recap_label,220), 'wager_category':category, 'odds':label(p.get('odds_text'),50)})
     return {'schema_version':1,'scope':'pk-v1','picks':picks,'excluded_legacy_unscoped':unknown}
 
 def publish(site,token,payload):
@@ -66,11 +72,12 @@ def publish(site,token,payload):
         raise ValueError('Site did not confirm row count')
     return value
 
-def _loop(db,guild,site,token):
+def _loop(db,guild,site,token,describe,category_sql):
+    if describe is not None: describe=lru_cache(maxsize=10000)(describe)
     digest=None; sent=0.; delay=15
     while True:
         try:
-            data=export_snapshot(db,guild)
+            data=export_snapshot(db,guild,describe,category_sql)
             raw=json.dumps(data,separators=(',',':'),sort_keys=True,allow_nan=False).encode()
             if len(raw)>_MAX: raise ValueError('Snapshot exceeds safe size')
             new=hashlib.sha256(raw).digest()
@@ -86,7 +93,7 @@ def _loop(db,guild,site,token):
             delay=min(delay*2,120)
         time.sleep(delay)
 
-def start_dashboard_publisher(db):
+def start_dashboard_publisher(db, describe=None, category_sql="wager_category"):
     global _started
     if os.environ.get('PK_DASHBOARD_ENABLED')!='1': return
     with _lock:
@@ -100,7 +107,7 @@ def start_dashboard_publisher(db):
                 raise ValueError('Invalid publisher configuration')
             if Path(db).resolve()!=Path('/var/data/bets.db').resolve() or not Path(db).is_file():
                 raise ValueError('Expected existing production database at the configured mount')
-            threading.Thread(target=_loop,args=(db,guild,site,token),name='pk-dashboard-readonly',daemon=True).start()
+            threading.Thread(target=_loop,args=(db,guild,site,token,describe,category_sql),name='pk-dashboard-readonly',daemon=True).start()
             _started=True
         except Exception as exc:
             print('PK dashboard not started:',type(exc).__name__,flush=True)

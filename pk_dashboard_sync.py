@@ -28,7 +28,7 @@ def valid_date(row):
     try: return date.fromisoformat(row['bet_date']).isoformat()
     except (ValueError, TypeError):
         # Follow the ledger's date fallback rather than silently dropping an old row.
-        dt=datetime.fromisoformat(row['graded_utc'].replace('Z','+00:00'))
+        dt=datetime.fromisoformat((row['graded_utc'] or row['created_utc']).replace('Z','+00:00'))
         if dt.tzinfo is None: raise ValueError('Missing grading timezone')
         return dt.astimezone(ZoneInfo('America/New_York')).date().isoformat()
 
@@ -40,15 +40,23 @@ def export_snapshot(db, guild_id, describe=None, category_sql="wager_category"):
     with contextlib.closing(sqlite3.connect(uri,uri=True,timeout=3)) as con:
         con.row_factory=sqlite3.Row
         # The production database may hold other guilds. Never export them or legacy unscoped rows.
+        # Read both tables in one SQLite snapshot. A grade moves the same message ID
+        # from pending to bets atomically; a graded row always wins a duplicate.
+        con.execute("BEGIN")
         rows=con.execute(f"""SELECT CAST(message_id AS TEXT) AS pick_id,capper,sport,bet_date,graded_utc,
-            result,risk_units,net_units,player,bet_type,market,line,platform,sportsbook,event,content,({category_sql}) AS normalized_category,odds_text
-            FROM bets WHERE guild_id=? ORDER BY bet_date,message_id""",(guild_id,)).fetchall()
+            result,risk_units,net_units,player,bet_type,market,line,platform,sportsbook,event,content,({category_sql}) AS normalized_category,odds_text,jump_url,created_utc
+            FROM bets WHERE guild_id=?
+            UNION ALL
+            SELECT CAST(message_id AS TEXT),capper,sport,bet_date,'' AS graded_utc,
+            'pending',risk_units,0.0,player,bet_type,market,line,platform,sportsbook,event,content,({category_sql}),odds_text,jump_url,created_utc
+            FROM pending WHERE guild_id=? AND NOT EXISTS(SELECT 1 FROM bets WHERE bets.guild_id=pending.guild_id AND bets.message_id=pending.message_id)
+            ORDER BY bet_date,pick_id""",(guild_id,guild_id)).fetchall()
         unknown=con.execute("SELECT count(*) FROM bets WHERE guild_id=0").fetchone()[0]
     if len(rows)>50000: raise ValueError('Ledger exceeds safe snapshot limit')
     picks=[]
     for row in rows:
         p=dict(row); result=p['result']
-        if result not in {'win','loss','push','void'} or not math.isfinite(p['risk_units']) or not math.isfinite(p['net_units']) or p['risk_units']<0:
+        if result not in {'win','loss','push','void','pending'} or not math.isfinite(p['risk_units']) or not math.isfinite(p['net_units']) or p['risk_units']<0:
             raise ValueError('Invalid graded record')
         pick=' '.join(str(p.get(k) or '').strip() for k in ('player','bet_type','line','market')).strip()
         recap_label=""
@@ -61,7 +69,7 @@ def export_snapshot(db, guild_id, describe=None, category_sql="wager_category"):
             'result':result,'risk_units':p['risk_units'],'net_units':p['net_units'],
             'pick':label(pick or p.get('event') or ('Pick '+p['pick_id']),500),
             'platform':label(p.get('platform') or p.get('sportsbook') or 'Unknown'),
-            'market':label(p.get('market') or 'Unspecified'), 'recap_label':label(recap_label,220), 'wager_category':category, 'odds':label(p.get('odds_text'),50)})
+            'market':label(p.get('market') or 'Unspecified'), 'recap_label':label(recap_label,220), 'wager_category':category, 'odds':label(p.get('odds_text'),50), 'source_url':label(p.get('jump_url'),200)})
     return {'schema_version':1,'scope':'pk-v1','picks':picks,'excluded_legacy_unscoped':unknown}
 
 def publish(site,token,payload):
@@ -83,7 +91,7 @@ def _loop(db,guild,site,token,describe,category_sql):
             new=hashlib.sha256(raw).digest()
             if new!=digest or time.monotonic()-sent>=120:
                 result=publish(site,token,raw); digest=new;sent=time.monotonic()
-                print('PK dashboard read-only sync:',result['count'],'graded rows; legacy unscoped:',data['excluded_legacy_unscoped'],flush=True)
+                print('PK dashboard read-only sync:',result['count'],'total rows (including pending); legacy unscoped:',data['excluded_legacy_unscoped'],flush=True)
             delay=15
         except Exception as exc:
             # Fail open for the bot; this thread never modifies Discord or the ledger.

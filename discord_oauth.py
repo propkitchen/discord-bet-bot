@@ -2,6 +2,7 @@
 Do not point a public app at live PK data without tenant/integration review.
 """
 import asyncio
+import re
 from urllib.parse import urlencode, urlsplit
 import httpx
 from access import GuildContext,Member,Role,Channel,Overwrite,Denied,MANAGE_GUILD,ADMINISTRATOR,VIEW_CHANNEL,SEND_MESSAGES,READ_MESSAGE_HISTORY,ADD_REACTIONS
@@ -15,10 +16,10 @@ def snowflake(value):
     return s
 
 class DiscordProvider:
-    def __init__(self,client_id,client_secret,redirect_uri,bot_token):
+    def __init__(self,client_id,client_secret,redirect_uri,bot_token,*,http=None):
         self.client_id=snowflake(client_id);self.client_secret=client_secret;self.redirect_uri=redirect_uri;self._bot_token=bot_token
         if urlsplit(redirect_uri).scheme!="https" or not client_secret or not bot_token:raise ValueError("Missing secure Discord OAuth configuration")
-        self.http=httpx.AsyncClient(timeout=10,follow_redirects=False,headers={"User-Agent":"BetTracker OAuth pilot/1.0"})
+        self.http=http if http is not None else httpx.AsyncClient(timeout=10,follow_redirects=False,headers={"User-Agent":"BetTracker OAuth pilot/1.0"})
 
     def authorization_url(self,state):
         return "https://discord.com/oauth2/authorize?"+urlencode({"client_id":self.client_id,"redirect_uri":self.redirect_uri,"response_type":"code","scope":SCOPES,"state":state})
@@ -36,6 +37,25 @@ class DiscordProvider:
         return response.json()
 
     async def user(self,token):return await self._get("/users/@me",token)
+
+    async def avatar_png(self,token,user_id):
+        """Read a current, OAuth-verified user's avatar from Discord's fixed CDN only."""
+        user=await self.user(token)
+        uid=snowflake(user_id)
+        if str(user.get("id"))!=uid:raise Denied("Discord identity mismatch")
+        avatar=user.get("avatar")
+        if not isinstance(avatar,str) or not re.fullmatch(r"(?:a_)?[0-9a-f]{32}",avatar):
+            raise ValueError("No custom Discord avatar; upload a logo or skip")
+        # Use the first static PNG rendition, no arbitrary URL, redirects or OAuth token.
+        async with self.http.stream("GET",f"https://cdn.discordapp.com/avatars/{uid}/{avatar}.png",params={"size":256}) as response:
+            if response.status_code!=200:raise Denied("Discord avatar unavailable")
+            if response.headers.get("content-type","").split(";")[0] not in {"image/png","image/jpeg","image/webp"}:
+                raise Denied("Discord avatar unavailable")
+            data=bytearray()
+            async for chunk in response.aiter_bytes():
+                if len(data)+len(chunk)>512*1024:raise Denied("Discord avatar exceeds size limit")
+                data.extend(chunk)
+        return bytes(data)
 
     async def guilds(self,token):
         # Discord returns up to 200 guilds in a single page. Bounded pagination.

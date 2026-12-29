@@ -4,6 +4,7 @@ This deliberately lacks a production bridge and deploy command.
 import contextlib
 import csv
 import io
+import json
 import secrets
 import sqlite3
 import time
@@ -16,10 +17,11 @@ from access import *
 from corrections import preview,commit,Conflict
 from play_drafts import PublishConflict,authorize,authorize_roles
 from starlette.concurrency import run_in_threadpool
+from profiles import MAX_PROFILE_BODY, ProfileConflict, ProfileDenied, upload_png
 
 COOKIE="__Host-bettracker_session"
 STATE_COOKIE="__Host-bettracker_oauth"
-def create_app(*,provider,sessions,policies,ledger_path,rules,origin,corrections_enabled=False,draft_store=None,draft_mappings=None,draft_sender=None,draft_registrar=None,config_store=None):
+def create_app(*,provider,sessions,policies,ledger_path,rules,origin,corrections_enabled=False,draft_store=None,draft_mappings=None,draft_sender=None,draft_registrar=None,config_store=None,profile_store=None):
     app=FastAPI(docs_url=None,redoc_url=None,openapi_url=None)
     web=Path(__file__).parent/"web"
     app.mount("/pilot-assets",StaticFiles(directory=web),name="pilot-assets")
@@ -31,6 +33,8 @@ def create_app(*,provider,sessions,policies,ledger_path,rules,origin,corrections
     async def setup_page():return FileResponse(web/"server-setup.html")
     @app.get("/create-play")
     async def create_play_page():return FileResponse(web/"create-play.html")
+    @app.get("/profile")
+    async def profile_page():return FileResponse(web/"profile.html")
     previews={}
     setup_previews={}
 
@@ -45,12 +49,14 @@ def create_app(*,provider,sessions,policies,ledger_path,rules,origin,corrections
         s=sessions.get(request.cookies.get(COOKIE))
         if not s:unauthorized()
         return s
-    async def body(request,s):
+    async def body(request,s,max_bytes=16384):
         if request.headers.get("origin")!=origin or not secrets.compare_digest(request.headers.get("x-csrf-token",""),s["csrf"]):raise HTTPException(403,"Invalid request origin or session")
-        raw=await request.body()
-        if len(raw)>16384:raise HTTPException(413,"Request too large")
+        raw=bytearray()
+        async for chunk in request.stream():
+            if len(raw)+len(chunk)>max_bytes:raise HTTPException(413,"Request too large")
+            raw.extend(chunk)
         try:
-            d=await request.json()
+            d=json.loads(raw)
             if not isinstance(d,dict):raise ValueError()
             return d
         except Exception:raise HTTPException(400,"Invalid request")
@@ -108,6 +114,57 @@ def create_app(*,provider,sessions,policies,ledger_path,rules,origin,corrections
             owner=bool(g.get("owner"));bits=int(g.get("permissions","0"))
             result.append({"id":gid,"name":str(g["name"]),"configured":gid in policies or bool(config_store and config_store.policy(gid)),"may_setup":owner or bool(bits&(MANAGE_GUILD|ADMINISTRATOR))})
         return {"servers":result}
+
+    async def profile_access(request,guild):
+        s=session(request)
+        ctx=await context(s,guild)
+        p=policy(guild)
+        try:
+            if not permitted_channels(ctx,p,s["user_id"],guild):
+                raise Denied("At least one currently accessible channel required")
+        except Denied:
+            raise HTTPException(403,"Current configured server access required")
+        if profile_store is None:raise HTTPException(409,"Profile setup is not enabled")
+        return s
+
+    @app.get("/api/servers/{guild}/profile")
+    async def creator_profile(guild:str,request:Request):
+        s=await profile_access(request,guild)
+        return profile_store.get(guild,s["user_id"],s["name"])
+
+    @app.post("/api/servers/{guild}/profile")
+    async def creator_profile_save(guild:str,request:Request):
+        s=await profile_access(request,guild)
+        data=await body(request,s,MAX_PROFILE_BODY)
+        required={"revision","display_name","x_handle","logo_source"}
+        if not required<=set(data) or set(data)-required-{"image_b64"}:
+            raise HTTPException(400,"Invalid profile fields")
+        source=data["logo_source"]
+        png=None
+        try:
+            if source=="upload":
+                png=await run_in_threadpool(upload_png,data.get("image_b64"))
+            elif "image_b64" in data:
+                raise ValueError("Unexpected image data")
+            if source=="discord_avatar":
+                png=await provider.avatar_png(s["token"],s["user_id"])
+            # Recheck after network/image work before durable commit.
+            s=await profile_access(request,guild)
+            return await run_in_threadpool(profile_store.save,guild,s["user_id"],revision=data["revision"],
+                display_name=data["display_name"],x_handle=data["x_handle"],logo_source=source,logo_png=png)
+        except (Denied,ProfileDenied):
+            raise HTTPException(403,"That branding or account is unavailable")
+        except ProfileConflict as exc:
+            raise HTTPException(409,str(exc))
+        except (ValueError,TypeError) as exc:
+            raise HTTPException(400,str(exc))
+
+    @app.get("/api/servers/{guild}/profile/logo")
+    async def creator_profile_logo(guild:str,request:Request):
+        s=await profile_access(request,guild)
+        png=profile_store.logo(guild,s["user_id"],s["name"])
+        if not png:raise HTTPException(404,"No logo selected")
+        return Response(png,media_type="image/png")
 
     @app.get("/api/servers/{guild}/records")
     async def records(guild:str,request:Request):
@@ -236,8 +293,15 @@ def create_app(*,provider,sessions,policies,ledger_path,rules,origin,corrections
         except Denied:raise HTTPException(403,"Correction permission changed")
         except Conflict:raise HTTPException(409,"Bet changed; preview again")
         return result
+    def current_mappings(guild):
+        # Once a guild has a durable config, never fall through to stale static
+        # mappings when an admin removes a former capper/channel.
+        if config_store and config_store.get(guild):
+            return config_store.mappings(guild)
+        return {(g,c):m for (g,c),m in (draft_mappings or {}).items() if g==guild}
+
     def draft_mapping(guild,channel,user):
-        maps={**(draft_mappings or {}),**(config_store.mappings(guild) if config_store else {})}
+        maps=current_mappings(guild)
         m=maps.get((guild,channel))
         if not m or m.capper_id!=user:raise HTTPException(403,"Select your configured capper channel")
         return m
@@ -250,7 +314,7 @@ def create_app(*,provider,sessions,policies,ledger_path,rules,origin,corrections
     @app.get("/api/servers/{guild}/create-play/channels")
     async def create_channels(guild:str,request:Request):
         s=session(request);ctx,bc=await posting_context(s,guild);p=policy(guild);channels=[]
-        maps={**(draft_mappings or {}),**(config_store.mappings(guild) if config_store else {})}
+        maps=current_mappings(guild)
         for (g,c),mapping in maps.items():
             if g!=guild:continue
             try:name=authorize(ctx,bc,p,s["user_id"],mapping)

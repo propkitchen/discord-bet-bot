@@ -39,6 +39,7 @@ def authorize(ctx,botctx,policy,actor,mapping):
     # Avoid impersonating another chef. Manager posting for another capper will need an
     # explicit separately audited workflow; only self-posting is enabled in this pilot.
     if actor!=mapping.capper_id or mapping.channel_id not in policy.mapped_channel_ids:raise Denied("Choose your configured capper channel")
+    if policy.capper_channels and (mapping.channel_id,actor) not in policy.capper_channels:raise Denied("Current capper mapping required")
     required=VIEW_CHANNEL|SEND_MESSAGES
     c=next((c for c in ctx.channels if c.id==mapping.channel_id),None)
     if c is None or channel_permissions(ctx,c)&required!=required:raise Denied("Channel posting permission required")

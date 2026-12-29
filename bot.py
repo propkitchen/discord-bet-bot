@@ -3726,7 +3726,7 @@ async def on_ready() -> None:
     if os.getenv("PK_DASHBOARD_ENABLED") == "1":
         try:
             from pk_dashboard_sync import start_dashboard_publisher
-            start_dashboard_publisher(DB_PATH)
+            start_dashboard_publisher(DB_PATH, compact_bet_description, WAGER_CATEGORY_SQL)
         except Exception as exc:
             print("PK dashboard hook failed:", type(exc).__name__, flush=True)
 
